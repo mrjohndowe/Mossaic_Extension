@@ -870,6 +870,136 @@
     return [...new Set(keys.filter((key) => key !== "url:"))];
   };
 
+  const visualDuplicateIds = new Set();
+  const visualFingerprintCache = new Map();
+  const itemFingerprintCache = new Map();
+  let visualDedupeTask = null;
+  let visualDedupeRequested = false;
+  let visualDedupeGeneration = 0;
+
+  function visualFingerprint(src) {
+    if (!src) return Promise.resolve(null);
+    if (visualFingerprintCache.has(src)) return visualFingerprintCache.get(src);
+    const fingerprint = new Promise((resolve) => {
+      const image = new Image();
+      image.crossOrigin = "anonymous";
+      image.onload = () => {
+        try {
+          const size = 32;
+          const frequency = 8;
+          const canvas = document.createElement("canvas");
+          canvas.width = size;
+          canvas.height = size;
+          const context = canvas.getContext("2d", { willReadFrequently: true });
+          context.drawImage(image, 0, 0, size, size);
+          const pixels = context.getImageData(0, 0, size, size).data;
+          const gray = new Float32Array(size * size);
+          for (let p = 0, index = 0; p < pixels.length; p += 4, index++) {
+            gray[index] = pixels[p] * 0.299 + pixels[p + 1] * 0.587 + pixels[p + 2] * 0.114;
+          }
+          const cosine = Array.from({ length: frequency }, (_, f) =>
+            Array.from({ length: size }, (_, x) => Math.cos(((2 * x + 1) * f * Math.PI) / (2 * size)))
+          );
+          const coefficients = [];
+          for (let v = 0; v < frequency; v++) {
+            for (let u = 0; u < frequency; u++) {
+              let sum = 0;
+              for (let y = 0; y < size; y++) {
+                for (let x = 0; x < size; x++) sum += gray[y * size + x] * cosine[u][x] * cosine[v][y];
+              }
+              if (u || v) coefficients.push(sum);
+            }
+          }
+          const sorted = coefficients.slice().sort((a, b) => a - b);
+          const median = sorted[Math.floor(sorted.length / 2)];
+          resolve(coefficients.map((coefficient) => coefficient > median ? "1" : "0").join(""));
+        } catch {
+          resolve(null);
+        }
+      };
+      image.onerror = () => resolve(null);
+      image.src = src;
+    });
+    visualFingerprintCache.set(src, fingerprint);
+    if (visualFingerprintCache.size > 2000) visualFingerprintCache.delete(visualFingerprintCache.keys().next().value);
+    return fingerprint;
+  }
+
+  function visualSources(item) {
+    const urls = item.type === "gallery"
+      ? (item.slides || []).map((slide) => slide.thumb || slide.src)
+      : [item.thumb || item.full || item.video];
+    return [...new Set(urls.filter(Boolean))];
+  }
+
+  function fingerprintDistance(a, b) {
+    if (!a || !b || a.length !== b.length) return Infinity;
+    let distance = 0;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i] && ++distance > 4) return distance;
+    return distance;
+  }
+
+  function applyVisualDuplicates(items) {
+    const duplicates = new Set();
+    const buckets = Array.from({ length: 5 }, () => new Map());
+    const register = (id, hash) => {
+      for (let part = 0; part < buckets.length; part++) {
+        const start = Math.floor((part * hash.length) / buckets.length);
+        const end = Math.floor(((part + 1) * hash.length) / buckets.length);
+        const key = hash.slice(start, end);
+        if (!buckets[part].has(key)) buckets[part].set(key, []);
+        buckets[part].get(key).push({ id, hash });
+      }
+    };
+    for (const item of items) {
+      const hashes = itemFingerprintCache.get(item.id) || [];
+      const repeated = hashes.some((hash) => {
+        const candidates = new Set();
+        for (let part = 0; part < buckets.length; part++) {
+          const start = Math.floor((part * hash.length) / buckets.length);
+          const end = Math.floor(((part + 1) * hash.length) / buckets.length);
+          for (const candidate of buckets[part].get(hash.slice(start, end)) || []) candidates.add(candidate);
+        }
+        for (const candidate of candidates) if (fingerprintDistance(hash, candidate.hash) <= 4) return true;
+        return false;
+      });
+      if (repeated) duplicates.add(item.id);
+      else hashes.forEach((hash) => register(item.id, hash));
+    }
+    if (duplicates.size === visualDuplicateIds.size && [...duplicates].every((id) => visualDuplicateIds.has(id))) return;
+    visualDuplicateIds.clear();
+    duplicates.forEach((id) => visualDuplicateIds.add(id));
+    render();
+  }
+
+  function scheduleVisualDedupe() {
+    if (!settings.dedupe || state.favView || !state.items.length) return;
+    if (visualDedupeTask) {
+      visualDedupeRequested = true;
+      return;
+    }
+    const generation = visualDedupeGeneration;
+    visualDedupeTask = (async () => {
+      do {
+        visualDedupeRequested = false;
+        const items = state.items.slice();
+        for (let start = 0; start < items.length; start += 5) {
+          if (generation !== visualDedupeGeneration || !settings.dedupe) return;
+          const batch = items.slice(start, start + 5);
+          await Promise.all(batch.map(async (item) => {
+            if (itemFingerprintCache.has(item.id)) return;
+            const hashes = await Promise.all(visualSources(item).map(visualFingerprint));
+            itemFingerprintCache.set(item.id, hashes.filter(Boolean));
+          }));
+          applyVisualDuplicates(state.items);
+        }
+      } while (visualDedupeRequested && generation === visualDedupeGeneration);
+    })().finally(() => {
+      visualDedupeTask = null;
+      if (visualDedupeRequested && settings.dedupe) scheduleVisualDedupe();
+    });
+  }
+
   // Content filters from Settings. Not applied to the Favorites view, so favorites never vanish.
   function passes(i) {
     if (i.type === "gallery" && !settings.showGalleries) return false;
@@ -894,6 +1024,7 @@
       if (!state.showHidden && state.hidden.has(i.id)) return false;
       if (!state.favView) {
         if (!passes(i)) return false;
+        if (settings.dedupe && visualDuplicateIds.has(i.id)) return false;
         if (settings.dedupe) {
           const itemKeys = mediaKeys(i);
           if (itemKeys.some((key) => keys.has(key))) return false;
@@ -1036,6 +1167,7 @@
     updateMore();
     if (!list.length && !state.loading)
       setStatus(state.favView ? "No favorites yet. Tap ♡ on any post." : "No media found for this filter.");
+    scheduleVisualDedupe();
   }
 
   function hide(it) {
@@ -1458,7 +1590,7 @@
         { k: "showGalleries", label: "Show galleries", type: "toggle", fx: "render" },
         { k: "showGifs", label: "Show GIFs", type: "toggle", fx: "render" },
         { k: "showEmbeds", label: "Show YouTube and Vimeo", type: "toggle", fx: "render" },
-        { k: "dedupe", label: "Hide duplicate media", desc: "Hides repeated media URLs and crossposts, including overlaps between gallery slides.", type: "toggle", fx: "render" },
+        { k: "dedupe", label: "Hide duplicate media", desc: "Hides URL and crosspost matches plus visually similar reuploads, including gallery slides.", type: "toggle", fx: "render" },
         {
           k: "blockedWords", label: "Blocked words", desc: "Hide posts whose title contains any of these. Separate with commas.",
           type: "textarea", placeholder: "spoiler, meme, ad", fx: "lists,render",
@@ -1932,6 +2064,10 @@
   function reload() {
     listingRequest?.abort();
     listingRequest = null;
+    visualDedupeGeneration += 1;
+    visualDedupeRequested = false;
+    visualDuplicateIds.clear();
+    itemFingerprintCache.clear();
     state.loading = false;
     state.items = [];
     state.seenIds = new Set();

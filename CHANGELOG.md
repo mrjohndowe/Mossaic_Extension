@@ -21,6 +21,12 @@ All notable changes to **Mosaic for Reddit: Media Wall** are documented here.
 - Updated GitHub Actions dependencies to version 5.
 - Added automated dependency update support through Dependabot.
 
+## [2.5.7] - 2026-11-28
+
+### Changed
+- Added local perceptual thumbnail matching so duplicate media reuploaded under different URLs can be hidden.
+- Kept URL and crosspost matching as a fallback when a thumbnail cannot be analyzed.
+
 ## [2.5.6] - 2026-11-13
 
 ### Added
