@@ -21,6 +21,12 @@ All notable changes to **Mosaic for Reddit: Media Wall** are documented here.
 - Updated GitHub Actions dependencies to version 5.
 - Added automated dependency update support through Dependabot.
 
+## [2.5.8] - 2026-11-28
+
+### Fixed
+- Removed repeated images within the same gallery, using normalized URLs and visual thumbnail matching.
+- Restored the original gallery slides when duplicate hiding is disabled.
+
 ## [2.5.7] - 2026-11-28
 
 ### Changed

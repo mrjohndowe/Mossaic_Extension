@@ -873,6 +873,7 @@
   const visualDuplicateIds = new Set();
   const visualFingerprintCache = new Map();
   const itemFingerprintCache = new Map();
+  const originalGallerySlides = new Map();
   let visualDedupeTask = null;
   let visualDedupeRequested = false;
   let visualDedupeGeneration = 0;
@@ -926,10 +927,15 @@
   }
 
   function visualSources(item) {
-    const urls = item.type === "gallery"
-      ? (item.slides || []).map((slide) => slide.thumb || slide.src)
-      : [item.thumb || item.full || item.video];
-    return [...new Set(urls.filter(Boolean))];
+    if (item.type === "gallery") {
+      if (!originalGallerySlides.has(item.id)) originalGallerySlides.set(item.id, item.slides.slice());
+      return (originalGallerySlides.get(item.id) || []).map((slide) => ({
+        urlKey: mediaKeys({ full: slide.src })[0] || "",
+        src: slide.thumb || slide.src,
+      }));
+    }
+    const src = item.thumb || item.full || item.video;
+    return src ? [{ urlKey: mediaKeys({ full: src })[0] || "", src }] : [];
   }
 
   function fingerprintDistance(a, b) {
@@ -942,29 +948,62 @@
   function applyVisualDuplicates(items) {
     const duplicates = new Set();
     const buckets = Array.from({ length: 5 }, () => new Map());
-    const register = (id, hash) => {
-      for (let part = 0; part < buckets.length; part++) {
-        const start = Math.floor((part * hash.length) / buckets.length);
-        const end = Math.floor(((part + 1) * hash.length) / buckets.length);
-        const key = hash.slice(start, end);
-        if (!buckets[part].has(key)) buckets[part].set(key, []);
-        buckets[part].get(key).push({ id, hash });
+    const acceptedUrls = new Set();
+    const isRepeated = (record, localBuckets, localUrls) => {
+      if (record.urlKey && localUrls.has(record.urlKey)) return true;
+      if (!record.hash) return false;
+      for (let part = 0; part < localBuckets.length; part++) {
+        const start = Math.floor((part * record.hash.length) / localBuckets.length);
+        const end = Math.floor(((part + 1) * record.hash.length) / localBuckets.length);
+        const candidates = localBuckets[part].get(record.hash.slice(start, end)) || [];
+        if (candidates.some((candidate) => fingerprintDistance(record.hash, candidate.hash) <= 4)) return true;
+      }
+      return false;
+    };
+    const register = (record, localBuckets, localUrls) => {
+      if (record.urlKey) localUrls.add(record.urlKey);
+      if (!record.hash) return;
+      for (let part = 0; part < localBuckets.length; part++) {
+        const start = Math.floor((part * record.hash.length) / localBuckets.length);
+        const end = Math.floor(((part + 1) * record.hash.length) / localBuckets.length);
+        const key = record.hash.slice(start, end);
+        if (!localBuckets[part].has(key)) localBuckets[part].set(key, []);
+        localBuckets[part].get(key).push(record);
       }
     };
     for (const item of items) {
-      const hashes = itemFingerprintCache.get(item.id) || [];
-      const repeated = hashes.some((hash) => {
-        const candidates = new Set();
-        for (let part = 0; part < buckets.length; part++) {
-          const start = Math.floor((part * hash.length) / buckets.length);
-          const end = Math.floor(((part + 1) * hash.length) / buckets.length);
-          for (const candidate of buckets[part].get(hash.slice(start, end)) || []) candidates.add(candidate);
+      const records = itemFingerprintCache.get(item.id) || [];
+      let itemRecords = records;
+      if (item.type === "gallery") {
+        const original = originalGallerySlides.get(item.id) || item.slides;
+        const localBuckets = Array.from({ length: 5 }, () => new Map());
+        const localUrls = new Set();
+        const keptSlides = [];
+        itemRecords = [];
+        original.forEach((slide, index) => {
+          const record = records[index] || { urlKey: mediaKeys({ full: slide.src })[0] || "", hash: null };
+          if (isRepeated(record, localBuckets, localUrls)) return;
+          keptSlides.push(slide);
+          itemRecords.push(record);
+          register(record, localBuckets, localUrls);
+        });
+        item.slides = keptSlides;
+        if (keptSlides[0]) {
+          item.thumb = keptSlides[0].thumb || keptSlides[0].src;
+          item.full = keptSlides[0].src;
+          item.w = keptSlides[0].w || item.w;
+          item.h = keptSlides[0].h || item.h;
         }
-        for (const candidate of candidates) if (fingerprintDistance(hash, candidate.hash) <= 4) return true;
-        return false;
-      });
+        if (!keptSlides.length) {
+          duplicates.add(item.id);
+          continue;
+        }
+        const activeItem = visible()[state.index];
+        if (activeItem?.id === item.id) state.slide = Math.min(state.slide, keptSlides.length - 1);
+      }
+      const repeated = itemRecords.some((record) => isRepeated(record, buckets, acceptedUrls));
       if (repeated) duplicates.add(item.id);
-      else hashes.forEach((hash) => register(item.id, hash));
+      else itemRecords.forEach((record) => register(record, buckets, acceptedUrls));
     }
     if (duplicates.size === visualDuplicateIds.size && [...duplicates].every((id) => visualDuplicateIds.has(id))) return;
     visualDuplicateIds.clear();
@@ -983,13 +1022,21 @@
       do {
         visualDedupeRequested = false;
         const items = state.items.slice();
+        for (const item of items) {
+          if (item.type === "gallery" && !originalGallerySlides.has(item.id)) {
+            originalGallerySlides.set(item.id, item.slides.slice());
+          }
+        }
         for (let start = 0; start < items.length; start += 5) {
           if (generation !== visualDedupeGeneration || !settings.dedupe) return;
           const batch = items.slice(start, start + 5);
           await Promise.all(batch.map(async (item) => {
             if (itemFingerprintCache.has(item.id)) return;
-            const hashes = await Promise.all(visualSources(item).map(visualFingerprint));
-            itemFingerprintCache.set(item.id, hashes.filter(Boolean));
+            const records = await Promise.all(visualSources(item).map(async (source) => ({
+              urlKey: source.urlKey,
+              hash: await visualFingerprint(source.src),
+            })));
+            itemFingerprintCache.set(item.id, records);
           }));
           applyVisualDuplicates(state.items);
         }
@@ -1100,6 +1147,13 @@
   }
 
   function render(append) {
+    if (!settings.dedupe) {
+      visualDuplicateIds.clear();
+      for (const item of state.items) {
+        const original = originalGallerySlides.get(item.id);
+        if (original) item.slides = original.slice();
+      }
+    }
     syncHeader();
     const list = visible();
     ui.count.textContent = `${list.length} posts · ∞ unlimited`;
@@ -2068,6 +2122,7 @@
     visualDedupeRequested = false;
     visualDuplicateIds.clear();
     itemFingerprintCache.clear();
+    originalGallerySlides.clear();
     state.loading = false;
     state.items = [];
     state.seenIds = new Set();
